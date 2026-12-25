@@ -1,0 +1,4 @@
+# The APK lives only as a GitHub Release asset — never commit it to git.
+*.apk
+work/
+downloaded-apk/

@@ -1,0 +1,127 @@
+name: Verify release APK
+
+# Runs when a release is published, and can be run manually for any tag.
+# Proves the full chain for the published asset:
+#   GitHub API digest == checksums.txt == locally computed SHA-256 of a
+#   fresh full download, plus size, public unauthenticated reachability,
+#   and APK structure (via scripts/verify-apk.sh).
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to verify, e.g. v16.4.0"
+        required: true
+        default: "v16.4.0"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-release
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate tag and read asset metadata from the GitHub API
+        id: asset
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Refusing unexpected tag format: $TAG" >&2
+            exit 1
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" > release.json
+          asset_name="$(jq -r '.assets[0].name' release.json)"
+          asset_size="$(jq -r '.assets[0].size' release.json)"
+          asset_state="$(jq -r '.assets[0].state' release.json)"
+          asset_digest="$(jq -r '.assets[0].digest' release.json)"
+          asset_url="$(jq -r '.assets[0].browser_download_url' release.json)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "name=$asset_name" >> "$GITHUB_OUTPUT"
+          echo "size=$asset_size" >> "$GITHUB_OUTPUT"
+          echo "state=$asset_state" >> "$GITHUB_OUTPUT"
+          echo "digest=$asset_digest" >> "$GITHUB_OUTPUT"
+          echo "ASSET_NAME=$asset_name" >> "$GITHUB_ENV"
+          echo "ASSET_SIZE=$asset_size" >> "$GITHUB_ENV"
+          echo "ASSET_URL=$asset_url" >> "$GITHUB_ENV"
+          echo "Asset: $asset_name ($asset_size bytes, state=$asset_state)"
+          echo "API digest: $asset_digest"
+          [ "$asset_state" = "uploaded" ] || { echo "Asset state is not 'uploaded': $asset_state" >&2; exit 1; }
+          case "$asset_digest" in
+            sha256:*) : ;;
+            *) echo "Asset has no sha256 digest in the API: $asset_digest" >&2; exit 1 ;;
+          esac
+
+      - name: Compare API digest with checksums.txt
+        id: checksum
+        env:
+          API_DIGEST: ${{ steps.asset.outputs.digest }}
+        run: |
+          set -euo pipefail
+          expected="$(awk -v f="$ASSET_NAME" '$2 == f {print $1}' checksums.txt)"
+          if [ -z "$expected" ]; then
+            echo "No checksums.txt entry for $ASSET_NAME" >&2
+            echo "checksums.txt must be updated in the same commit that publishes the release (see README pipeline)." >&2
+            exit 1
+          fi
+          api_hash="${API_DIGEST#sha256:}"
+          if [ "$api_hash" != "$expected" ]; then
+            echo "Digest mismatch: API=$api_hash checksums.txt=$expected" >&2
+            exit 1
+          fi
+          echo "expected=$expected" >> "$GITHUB_OUTPUT"
+          echo "EXPECTED_SHA256=$expected" >> "$GITHUB_ENV"
+          echo "OK: API digest matches checksums.txt ($expected)"
+
+      - name: Public unauthenticated range check
+        run: |
+          set -euo pipefail
+          code="$(curl -sL -r 0-1023 -o head.bin -w '%{http_code}' "$ASSET_URL" || true)"
+          echo "HTTP status: $code"
+          [ "$code" = "206" ] || { echo "Expected HTTP 206 for a range request, got $code" >&2; exit 1; }
+          python3 -c "d=open('head.bin','rb').read(); print('range bytes:', len(d), 'magic:', d[:4]); assert len(d)==1024 and d[:2]==b'PK', 'not a PK zip/APK payload'"
+
+      - name: Download the full asset and verify it
+        env:
+          EXPECTED_SIZE: ${{ steps.asset.outputs.size }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.apk' --dir downloaded-apk
+          apk="$(find downloaded-apk -maxdepth 1 -name '*.apk' | head -n 1)"
+          [ -n "$apk" ] || { echo "No .apk asset was downloaded" >&2; exit 1; }
+          # EXPECTED_SHA256 / EXPECTED_SIZE come from checksums.txt + the API
+          # above, so this also catches a script that was not updated for a
+          # new version. Certificate fingerprint stays the script default.
+          ./scripts/verify-apk.sh "$apk"
+
+      - name: Write summary
+        if: success()
+        env:
+          API_DIGEST: ${{ steps.asset.outputs.digest }}
+        run: |
+          {
+            echo "## Verified release APK"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Tag | \`$TAG\` |"
+            echo "| Asset | \`$ASSET_NAME\` |"
+            echo "| Size (bytes) | $ASSET_SIZE |"
+            echo "| SHA-256 (API = checksums.txt = downloaded file) | \`$EXPECTED_SHA256\` |"
+            echo "| Public URL | $ASSET_URL |"
+            echo ""
+            echo "Downloaded in full, re-hashed, and passed \`scripts/verify-apk.sh\`."
+          } >> "$GITHUB_STEP_SUMMARY"
